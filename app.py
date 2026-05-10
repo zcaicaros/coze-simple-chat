@@ -103,12 +103,16 @@ def api_send():
 
     def generate():
         import threading
-        import queue as q_mod
 
-        data_queue = q_mod.Queue()
+        # 第一步：在后台线程里完整拿到 Coze 回复
+        result = {'answer': '', 'conv_id': '', 'error': ''}
+        done_event = threading.Event()
 
         def fetch():
             try:
+                buf = ''
+                current_event = None
+                parts = []
                 with requests.post(
                     f'{COZE_API_BASE}/v3/chat',
                     headers=headers,
@@ -117,64 +121,58 @@ def api_send():
                     timeout=60,
                 ) as resp:
                     for chunk in resp.iter_content(chunk_size=None):
-                        if chunk:
-                            data_queue.put(('data', chunk))
-                data_queue.put(('end', None))
+                        if not chunk:
+                            continue
+                        buf += chunk.decode('utf-8', errors='replace')
+                        while '\n' in buf:
+                            line, buf = buf.split('\n', 1)
+                            line = line.strip()
+                            if line.startswith('event:'):
+                                current_event = line[6:].strip()
+                            elif line.startswith('data:'):
+                                ds = line[5:].strip()
+                                if '[DONE]' in ds:
+                                    break
+                                try:
+                                    d = json.loads(ds)
+                                except json.JSONDecodeError:
+                                    continue
+                                if not result['conv_id']:
+                                    result['conv_id'] = d.get('conversation_id', '')
+                                if (current_event == 'conversation.message.delta'
+                                        and d.get('role') == 'assistant'
+                                        and d.get('type') == 'answer'
+                                        and d.get('content')):
+                                    parts.append(d['content'])
+                                if current_event == 'conversation.chat.completed':
+                                    break
+                result['answer'] = ''.join(parts)
             except Exception as e:
-                data_queue.put(('error', str(e)))
+                result['error'] = str(e)
+            finally:
+                done_event.set()
 
         threading.Thread(target=fetch, daemon=True).start()
+        done_event.wait(timeout=60)
 
-        buf = ''
-        seen_conv_id = False
-        current_event = None
-        try:
-            while True:
-                try:
-                    kind, chunk = data_queue.get(timeout=60)
-                except q_mod.Empty:
-                    yield 'data: {"type":"error","content":"timeout"}\n\n'
-                    return
+        # 第二步：纯本地操作，把结果流式吐给浏览器
+        if result['error']:
+            yield f'data: {json.dumps({"type": "error", "content": result["error"]})}\n\n'
+            return
 
-                if kind == 'error':
-                    yield f'data: {json.dumps({"type": "error", "content": chunk})}\n\n'
-                    return
+        if not result['answer']:
+            yield 'data: {"type":"error","content":"no response from bot"}\n\n'
+            return
 
-                if kind == 'end':
-                    yield 'data: {"type":"done"}\n\n'
-                    return
+        if result['conv_id']:
+            yield f'data: {json.dumps({"type": "conversation_id", "content": result["conv_id"]})}\n\n'
 
-                buf += chunk.decode('utf-8', errors='replace')
-                while '\n' in buf:
-                    line, buf = buf.split('\n', 1)
-                    line = line.strip()
-                    if line.startswith('event:'):
-                        current_event = line[6:].strip()
-                        continue
-                    if not line.startswith('data:'):
-                        continue
-                    data_str = line[5:].strip()
-                    if '[DONE]' in data_str:
-                        yield 'data: {"type":"done"}\n\n'
-                        return
-                    try:
-                        d = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-                    conv_id = d.get('conversation_id', '')
-                    if conv_id and not seen_conv_id:
-                        seen_conv_id = True
-                        yield f'data: {json.dumps({"type": "conversation_id", "content": conv_id})}\n\n'
-                    if (current_event == 'conversation.message.delta'
-                            and d.get('role') == 'assistant'
-                            and d.get('type') == 'answer'
-                            and d.get('content')):
-                        yield f'data: {json.dumps({"type": "delta", "content": d["content"]})}\n\n'
-                    if current_event == 'conversation.chat.completed':
-                        yield 'data: {"type":"done"}\n\n'
-                        return
-        except GeneratorExit:
-            pass
+        # 每次吐 5 个字符，模拟打字效果
+        answer = result['answer']
+        for i in range(0, len(answer), 5):
+            yield f'data: {json.dumps({"type": "delta", "content": answer[i:i+5]})}\n\n'
+
+        yield 'data: {"type":"done"}\n\n'
 
     return Response(
         stream_with_context(generate()),
