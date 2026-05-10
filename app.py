@@ -102,50 +102,79 @@ def api_send():
         payload['conversation_id'] = conversation_id
 
     def generate():
+        import threading
+        import queue as q_mod
+
+        data_queue = q_mod.Queue()
+
+        def fetch():
+            try:
+                with requests.post(
+                    f'{COZE_API_BASE}/v3/chat',
+                    headers=headers,
+                    json=payload,
+                    stream=True,
+                    timeout=60,
+                ) as resp:
+                    for chunk in resp.iter_content(chunk_size=None):
+                        if chunk:
+                            data_queue.put(('data', chunk))
+                data_queue.put(('end', None))
+            except Exception as e:
+                data_queue.put(('error', str(e)))
+
+        threading.Thread(target=fetch, daemon=True).start()
+
+        buf = ''
+        seen_conv_id = False
+        current_event = None
         try:
-            with requests.post(
-                f'{COZE_API_BASE}/v3/chat',
-                headers=headers,
-                json=payload,
-                stream=True,
-                timeout=60,
-            ) as resp:
-                print(f'[Coze] HTTP {resp.status_code}')
-                buf = ''
-                for chunk in resp.iter_content(chunk_size=None, decode_unicode=True):
-                    if not chunk:
+            while True:
+                try:
+                    kind, chunk = data_queue.get(timeout=60)
+                except q_mod.Empty:
+                    yield 'data: {"type":"error","content":"timeout"}\n\n'
+                    return
+
+                if kind == 'error':
+                    yield f'data: {json.dumps({"type": "error", "content": chunk})}\n\n'
+                    return
+
+                if kind == 'end':
+                    yield 'data: {"type":"done"}\n\n'
+                    return
+
+                buf += chunk.decode('utf-8', errors='replace')
+                while '\n' in buf:
+                    line, buf = buf.split('\n', 1)
+                    line = line.strip()
+                    if line.startswith('event:'):
+                        current_event = line[6:].strip()
                         continue
-                    buf += chunk
-                    while '\n' in buf:
-                        line, buf = buf.split('\n', 1)
-                        line = line.strip()
-                        if not line.startswith('data:'):
-                            continue
-                        data_str = line[5:].strip()
-                        print(f'[Coze] data: {data_str[:120]}')
-                        if '[DONE]' in data_str:
-                            yield 'data: {"type":"done"}\n\n'
-                            return
-                        try:
-                            data = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            continue
-                        # 拿到 conversation_id
-                        conv_id = data.get('conversation_id', '')
-                        if conv_id and not conversation_id:
-                            yield f'data: {json.dumps({"type": "conversation_id", "content": conv_id})}\n\n'
-                        # 流式文字内容
-                        if (data.get('role') == 'assistant'
-                                and data.get('type') == 'answer'
-                                and data.get('content')):
-                            yield f'data: {json.dumps({"type": "delta", "content": data["content"]})}\n\n'
-                        # 对话结束
-                        if data.get('status') == 'completed':
-                            yield 'data: {"type":"done"}\n\n'
-                            return
-        except Exception as e:
-            print(f'[Coze] ERROR: {e}')
-            yield f'data: {json.dumps({"type": "error", "content": str(e)})}\n\n'
+                    if not line.startswith('data:'):
+                        continue
+                    data_str = line[5:].strip()
+                    if '[DONE]' in data_str:
+                        yield 'data: {"type":"done"}\n\n'
+                        return
+                    try:
+                        d = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    conv_id = d.get('conversation_id', '')
+                    if conv_id and not seen_conv_id:
+                        seen_conv_id = True
+                        yield f'data: {json.dumps({"type": "conversation_id", "content": conv_id})}\n\n'
+                    if (current_event == 'conversation.message.delta'
+                            and d.get('role') == 'assistant'
+                            and d.get('type') == 'answer'
+                            and d.get('content')):
+                        yield f'data: {json.dumps({"type": "delta", "content": d["content"]})}\n\n'
+                    if current_event == 'conversation.chat.completed':
+                        yield 'data: {"type":"done"}\n\n'
+                        return
+        except GeneratorExit:
+            pass
 
     return Response(
         stream_with_context(generate()),
@@ -158,4 +187,4 @@ def api_send():
 
 
 if __name__ == '__main__':
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    app.run(debug=False, host='0.0.0.0', port=5000, threaded=True)
