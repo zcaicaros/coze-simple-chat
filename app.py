@@ -74,6 +74,7 @@ def chat():
 @app.route('/api/send', methods=['POST'])
 @login_required
 def api_send():
+    print('[API] api_send called', flush=True)
     body = request.get_json()
     message = body.get('message', '').strip()
     conversation_id = body.get('conversation_id')
@@ -109,8 +110,8 @@ def api_send():
         done_event = threading.Event()
 
         def fetch():
+            print('[FETCH] thread started', flush=True)
             try:
-                buf = ''
                 current_event = None
                 parts = []
                 with requests.post(
@@ -120,40 +121,47 @@ def api_send():
                     stream=True,
                     timeout=60,
                 ) as resp:
-                    for chunk in resp.iter_content(chunk_size=None):
-                        if not chunk:
+                    print(f'[FETCH] Coze HTTP {resp.status_code}', flush=True)
+                    for raw_bytes in resp.iter_lines():
+                        if not raw_bytes:
                             continue
-                        buf += chunk.decode('utf-8', errors='replace')
-                        while '\n' in buf:
-                            line, buf = buf.split('\n', 1)
-                            line = line.strip()
-                            if line.startswith('event:'):
-                                current_event = line[6:].strip()
-                            elif line.startswith('data:'):
-                                ds = line[5:].strip()
-                                if '[DONE]' in ds:
-                                    break
-                                try:
-                                    d = json.loads(ds)
-                                except json.JSONDecodeError:
-                                    continue
-                                if not result['conv_id']:
-                                    result['conv_id'] = d.get('conversation_id', '')
-                                if (current_event == 'conversation.message.delta'
-                                        and d.get('role') == 'assistant'
-                                        and d.get('type') == 'answer'
-                                        and d.get('content')):
-                                    parts.append(d['content'])
-                                if current_event == 'conversation.chat.completed':
-                                    break
+                        raw = raw_bytes.decode('utf-8', errors='replace')
+                        if raw.startswith('event:'):
+                            current_event = raw[6:].strip()
+                        elif raw.startswith('data:'):
+                            ds = raw[5:].strip()
+                            if '[DONE]' in ds:
+                                print('[FETCH] got DONE', flush=True)
+                                break
+                            try:
+                                d = json.loads(ds)
+                            except json.JSONDecodeError as e:
+                                print(f'[FETCH] json error: {e} ds={repr(ds[:60])}', flush=True)
+                                continue
+                            if not result['conv_id']:
+                                result['conv_id'] = d.get('conversation_id', '')
+                            role = d.get('role')
+                            typ  = d.get('type')
+                            cont = d.get('content', '')
+                            if (current_event == 'conversation.message.delta'
+                                    and role == 'assistant'
+                                    and typ == 'answer'
+                                    and cont):
+                                parts.append(cont)
+                            if current_event == 'conversation.chat.completed':
+                                break
                 result['answer'] = ''.join(parts)
+                print(f'[FETCH] done, answer={repr(result["answer"][:40])}', flush=True)
             except Exception as e:
                 result['error'] = str(e)
+                print(f'[FETCH] error: {e}', flush=True)
             finally:
                 done_event.set()
 
         threading.Thread(target=fetch, daemon=True).start()
+        print('[API] waiting for fetch...', flush=True)
         done_event.wait(timeout=60)
+        print(f'[API] fetch finished: error={result["error"]!r}, answer_len={len(result["answer"])}', flush=True)
 
         # 第二步：纯本地操作，把结果流式吐给浏览器
         if result['error']:
